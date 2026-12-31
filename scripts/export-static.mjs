@@ -13,10 +13,27 @@ async function exportStatic() {
   const res = await ssr.fetch(new Request("http://localhost/"));
   let html = await res.text();
 
-  // Adjust asset paths to work relative to any base path or repo subfolder
+  // Adjust asset paths to work relative to any base path, repo subfolder, or YouTube Playables bundle
   html = html.replace(/href="\/assets\//g, 'href="./assets/');
   html = html.replace(/src="\/assets\//g, 'src="./assets/');
   html = html.replace(/"\/assets\//g, '"./assets/');
+  html = html.replace(/href="\/favicon\.ico"/g, 'href="./favicon.ico"');
+
+  // Guarantee the YouTube Playables SDK script is loaded in <head> BEFORE any modulepreload or game code
+  const ytSdkTag = '<script src="https://www.youtube.com/game_api/v1"></script>';
+  html = html.replace(/<script\b[^>]*src="https:\/\/www\.youtube\.com\/game_api\/v1"[^>]*><\/script>/gi, "");
+  if (html.includes("<head>")) {
+    html = html.replace("<head>", `<head>${ytSdkTag}`);
+  } else {
+    throw new Error("Generated HTML is missing <head> tag for YouTube Playables SDK injection.");
+  }
+
+  const headCloseIdx = html.indexOf("</head>");
+  const sdkIdx = html.indexOf(ytSdkTag);
+  const firstGameModuleIdx = html.search(/<link[^>]+rel="modulepreload"|<script[^>]+type="module"/i);
+  if (sdkIdx === -1 || sdkIdx > headCloseIdx || (firstGameModuleIdx !== -1 && sdkIdx > firstGameModuleIdx)) {
+    throw new Error("YouTube Playables SDK script must appear in <head> before any game module scripts.");
+  }
 
   const distDir = path.resolve("dist");
   if (!fs.existsSync(distDir)) {

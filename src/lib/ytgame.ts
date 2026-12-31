@@ -1,10 +1,10 @@
 /**
- * Thin wrapper around the YouTube Playables SDK (window.ytgame).
+ * YouTube Playables SDK wrapper (window.ytgame).
  *
- * The SDK script is loaded via a <script src="https://www.youtube.com/game_api/v1">
- * tag in src/routes/__root.tsx BEFORE any game code runs. When served outside
- * the YouTube Playables environment (local dev, direct web), the SDK runs as
- * a no-op — every helper here degrades gracefully.
+ * The SDK script is loaded via <script src="https://www.youtube.com/game_api/v1"></script>
+ * in index.html BEFORE any game code executes. When served outside the YouTube
+ * Playables environment (local dev, GitHub Pages), the SDK runs as a no-op and
+ * every helper here degrades gracefully.
  *
  * Docs: https://developers.google.com/youtube/gaming/playables/reference/sdk
  */
@@ -13,15 +13,16 @@ export type YtSdkErrorType =
   | "API_UNAVAILABLE"
   | "INVALID_PARAMS"
   | "SIZE_LIMIT_EXCEEDED"
+  | "RATE_LIMIT_EXCEEDED"
   | "UNKNOWN";
 
 export interface YtSdkError extends Error {
-  errorType: YtSdkErrorType;
+  errorType: YtSdkErrorType | number;
 }
 
 export interface YtContent {
   id: string;
-  contentType?: "PLAYABLE" | "VIDEO";
+  contentType?: number | "PLAYABLE" | "VIDEO";
 }
 
 export interface YtGame {
@@ -43,7 +44,7 @@ export interface YtGame {
   engagement: {
     sendScore: (score: { value: number }) => Promise<void>;
     openYTContent: (content: YtContent) => Promise<void>;
-    ContentType: { PLAYABLE: "PLAYABLE"; VIDEO: "VIDEO" };
+    ContentType?: { PLAYABLE: number | "PLAYABLE"; VIDEO: number | "VIDEO" };
   };
   health: {
     logError: () => void;
@@ -61,95 +62,152 @@ declare global {
   }
 }
 
+/** Maximum cloud save payload size allowed by YouTube Playables (3 MiB UTF-16). */
+export const MAX_CLOUD_SAVE_BYTES = 3 * 1024 * 1024;
+
+let firstFrameSent = false;
+let gameReadySent = false;
+
 function yt(): YtGame | undefined {
   if (typeof window === "undefined") return undefined;
   return window.ytgame;
 }
 
+function formatSdkError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err === undefined || err === null) return "unavailable";
+  return String(err);
+}
+
+/**
+ * Ensures a string is well-formed UTF-16 (no unpaired surrogates) as required
+ * by ytgame.game.saveData().
+ */
+export function ensureWellFormedUtf16(input: string): string {
+  const s = input as string & {
+    isWellFormed?: () => boolean;
+    toWellFormed?: () => string;
+  };
+  if (typeof s.isWellFormed === "function" && s.isWellFormed()) return input;
+  if (typeof s.toWellFormed === "function") return s.toWellFormed();
+  return input.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
 /** True when running inside the actual YouTube Playables environment. */
 export function inPlayablesEnv(): boolean {
   const g = yt();
-  return !!g && g.IN_PLAYABLES_ENV === true;
+  return typeof g !== "undefined" && g.IN_PLAYABLES_ENV === true;
 }
 
-/** Notifies YouTube the first frame is on screen. Required. */
-export function firstFrameReady() {
+/** Returns the loaded YouTube Playables SDK version, or "local" if absent. */
+export function getSdkVersion(): string {
+  return yt()?.SDK_VERSION || "local";
+}
+
+export function hasFirstFrameReady(): boolean {
+  return firstFrameSent;
+}
+
+export function hasGameReady(): boolean {
+  return gameReadySent;
+}
+
+/** Notifies YouTube the first frame is on screen. Required once before gameReady. */
+export function firstFrameReady(): boolean {
+  if (firstFrameSent) return true;
+  firstFrameSent = true;
   try {
-    yt()?.game.firstFrameReady();
+    yt()?.game?.firstFrameReady?.();
+    return true;
   } catch {
-    /* no-op outside Playables */
+    return false;
   }
 }
 
-/** Notifies YouTube the game is interactable. Required, after firstFrameReady. */
-export function gameReady() {
+/** Notifies YouTube the game is interactable. Required, strictly after firstFrameReady. */
+export function gameReady(): boolean {
+  if (gameReadySent) return true;
+  if (!firstFrameSent) {
+    firstFrameReady();
+  }
+  gameReadySent = true;
   try {
-    yt()?.game.gameReady();
+    yt()?.game?.gameReady?.();
+    return true;
   } catch {
-    /* no-op */
+    return false;
   }
 }
 
-/** Loads cloud save data. Resolves to "" outside Playables. */
+/** Loads cloud save data. Resolves to "" outside Playables or on failure. */
 export async function loadCloudData(): Promise<string> {
   const g = yt();
-  if (!g) return "";
+  if (!g?.game?.loadData) return "";
   try {
     return (await g.game.loadData()) ?? "";
   } catch {
+    if (g.IN_PLAYABLES_ENV) logWarning();
     return "";
   }
 }
 
-/** Saves cloud data (max 3 MiB). No-op outside Playables. */
+/** Saves cloud data (well-formed UTF-16, max 3 MiB). No-op outside Playables. */
 export async function saveCloudData(data: string): Promise<void> {
-  const g = yt();
-  if (!g) return;
-  try {
-    await g.game.saveData(data);
-  } catch {
-    /* rate-limited or unavailable */
-  }
+  await saveCloudDataStrict(data);
 }
 
 /**
- * Strict variant of saveCloudData that surfaces success/failure so callers
- * can implement a retry queue. Outside Playables it resolves { ok: true }
- * (nothing to persist remotely; localStorage already holds the data).
+ * Strict variant of saveCloudData that enforces UTF-16 validity and 3 MiB
+ * limits and surfaces success/failure so callers can run a retry queue.
  */
 export async function saveCloudDataStrict(
   data: string,
 ): Promise<{ ok: boolean; error?: string; noop?: boolean }> {
+  const wellFormed = ensureWellFormedUtf16(data);
+  if (wellFormed.length * 2 > MAX_CLOUD_SAVE_BYTES) {
+    logError();
+    return { ok: false, error: "SIZE_LIMIT_EXCEEDED (> 3 MiB UTF-16)" };
+  }
   const g = yt();
-  if (!g) return { ok: true, noop: true };
+  if (!g?.game?.saveData) return { ok: true, noop: true };
   try {
-    await g.game.saveData(data);
-    return { ok: true };
+    await g.game.saveData(wellFormed);
+    return { ok: true, noop: !g.IN_PLAYABLES_ENV };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: formatSdkError(e), noop: !g.IN_PLAYABLES_ENV };
   }
 }
 
-/** Reports a best/current score to YouTube. */
-export async function sendScore(value: number): Promise<void> {
+/** Reports a high score integer (<= Number.MAX_SAFE_INTEGER) to YouTube. */
+export async function sendScore(value: number): Promise<boolean> {
   const g = yt();
-  if (!g) return;
+  if (!g?.engagement?.sendScore || !Number.isFinite(value)) return false;
   const safe = Math.max(0, Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER));
   try {
     await g.engagement.sendScore({ value: safe });
+    return true;
   } catch {
-    /* ignore */
+    if (g.IN_PLAYABLES_ENV) logWarning();
+    return false;
   }
 }
 
-/** Opens a YouTube video or another Playable. */
-export async function openYTContent(id: string, type: "VIDEO" | "PLAYABLE" = "VIDEO") {
+/** Opens a YouTube video or another Playable via ytgame.engagement.openYTContent. */
+export async function openYTContent(
+  id: string,
+  type: "VIDEO" | "PLAYABLE" = "VIDEO",
+): Promise<boolean> {
   const g = yt();
-  if (!g) return false;
+  if (!g?.engagement?.openYTContent || !id) return false;
+  const resolvedType =
+    type === "PLAYABLE"
+      ? (g.engagement.ContentType?.PLAYABLE ?? 1)
+      : (g.engagement.ContentType?.VIDEO ?? 0);
   try {
-    await g.engagement.openYTContent({ id, contentType: type });
+    await g.engagement.openYTContent({ id, contentType: resolvedType });
     return true;
   } catch {
+    if (g.IN_PLAYABLES_ENV) logWarning();
     return false;
   }
 }
@@ -157,9 +215,9 @@ export async function openYTContent(id: string, type: "VIDEO" | "PLAYABLE" = "VI
 /** Returns whether YouTube wants audio enabled. Defaults to true outside Playables. */
 export function isAudioEnabled(): boolean {
   const g = yt();
-  if (!g) return true;
+  if (!g?.system?.isAudioEnabled) return true;
   try {
-    return g.system.isAudioEnabled();
+    return Boolean(g.system.isAudioEnabled());
   } catch {
     return true;
   }
@@ -167,7 +225,7 @@ export function isAudioEnabled(): boolean {
 
 export function onAudioEnabledChange(cb: (enabled: boolean) => void): () => void {
   const g = yt();
-  if (!g) return () => {};
+  if (!g?.system?.onAudioEnabledChange) return () => {};
   try {
     return g.system.onAudioEnabledChange(cb) ?? (() => {});
   } catch {
@@ -177,7 +235,7 @@ export function onAudioEnabledChange(cb: (enabled: boolean) => void): () => void
 
 export function onPause(cb: () => void): () => void {
   const g = yt();
-  if (!g) return () => {};
+  if (!g?.system?.onPause) return () => {};
   try {
     return g.system.onPause(cb) ?? (() => {});
   } catch {
@@ -187,7 +245,7 @@ export function onPause(cb: () => void): () => void {
 
 export function onResume(cb: () => void): () => void {
   const g = yt();
-  if (!g) return () => {};
+  if (!g?.system?.onResume) return () => {};
   try {
     return g.system.onResume(cb) ?? (() => {});
   } catch {
@@ -195,22 +253,26 @@ export function onResume(cb: () => void): () => void {
   }
 }
 
-/** Returns a BCP-47 tag from YouTube settings, or the browser default. */
+/**
+ * Returns a BCP-47 language tag from YouTube settings (e.g. "en-US"),
+ * or the browser default outside Playables. Never store in cloud save.
+ */
 export async function getLanguage(): Promise<string> {
+  const fallback =
+    typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
   const g = yt();
-  if (!g) {
-    return typeof navigator !== "undefined" ? navigator.language : "en-US";
-  }
+  if (!g?.system?.getLanguage) return fallback;
   try {
-    return await g.system.getLanguage();
+    const lang = await g.system.getLanguage();
+    return lang || fallback;
   } catch {
-    return "en-US";
+    return fallback;
   }
 }
 
 export function logError() {
   try {
-    yt()?.health.logError();
+    yt()?.health?.logError?.();
   } catch {
     /* ignore */
   }
@@ -218,20 +280,21 @@ export function logError() {
 
 export function logWarning() {
   try {
-    yt()?.health.logWarning();
+    yt()?.health?.logWarning?.();
   } catch {
     /* ignore */
   }
 }
 
-/** Request an interstitial ad at a natural break. Returns true if the request succeeded. */
+/** Request an interstitial ad at a natural break. Returns true if request succeeded. */
 export async function requestInterstitialAd(): Promise<boolean> {
   const g = yt();
-  if (!g) return false;
+  if (!g?.ads?.requestInterstitialAd) return false;
   try {
     await g.ads.requestInterstitialAd();
     return true;
   } catch {
+    if (g.IN_PLAYABLES_ENV) logWarning();
     return false;
   }
 }
@@ -239,10 +302,11 @@ export async function requestInterstitialAd(): Promise<boolean> {
 /** Request a rewarded ad. Resolves to true if the user earned the reward. */
 export async function requestRewardedAd(rewardId: string): Promise<boolean> {
   const g = yt();
-  if (!g) return false;
+  if (!g?.ads?.requestRewardedAd || !rewardId) return false;
   try {
-    return await g.ads.requestRewardedAd(rewardId);
+    return Boolean(await g.ads.requestRewardedAd(rewardId));
   } catch {
+    if (g.IN_PLAYABLES_ENV) logWarning();
     return false;
   }
 }

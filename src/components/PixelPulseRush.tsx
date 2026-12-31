@@ -15,20 +15,11 @@ import {
 } from "@/lib/cloud-save-analytics";
 import { TypeSafeNeuralInspector } from "@/components/TypeSafeNeuralInspector";
 import {
-  Brain,
   Volume2,
   VolumeX,
   Play,
   RotateCcw,
-  Sparkles,
   Trophy,
-  Share2,
-  Copy,
-  Download,
-  Flame,
-  Gauge,
-  Sliders,
-  ChevronRight,
   Gamepad2,
   Maximize,
   Minimize,
@@ -186,6 +177,10 @@ function safeStringify(v: unknown): string {
 }
 
 type DebugInfo = {
+  sdkVersion: string;
+  ytLanguage: string;
+  firstFrameReadyAt: number | null;
+  gameReadyAt: number | null;
   cloudSchemaVersion: number;
   cloudSourceVersion: number | null;
   cloudMigrationStatus: MigrationStatus | "pending";
@@ -586,7 +581,11 @@ class ChiptuneEngine {
     return drift;
   }
 
+  stopped = false;
+
   stop() {
+    if (this.stopped) return;
+    this.stopped = true;
     this.running = false;
     try {
       this.master.gain.exponentialRampToValueAtTime(
@@ -598,7 +597,9 @@ class ChiptuneEngine {
     }
     setTimeout(() => {
       try {
-        this.ctx.close();
+        if (this.ctx.state !== "closed") {
+          void this.ctx.close().catch(() => {});
+        }
       } catch {
         /* ignore */
       }
@@ -606,7 +607,9 @@ class ChiptuneEngine {
   }
 
   async resume() {
-    if (this.ctx.state !== "running") await this.ctx.resume();
+    if (this.ctx.state !== "running" && this.ctx.state !== "closed") {
+      await this.ctx.resume().catch(() => {});
+    }
   }
 }
 
@@ -633,12 +636,16 @@ export default function PixelPulseRush() {
   const latencyOffsetRef = useRef(0);
 
   const [difficulty, setDifficulty] = useState<Difficulty>("normal");
+  const difficultyRef = useRef<Difficulty>("normal");
+  difficultyRef.current = difficulty;
   const [state, setState] = useState<GameState>("idle");
   const [hud, setHud] = useState({ score: 0, combo: 0, misses: 0, best: 0 });
   const [finalStats, setFinalStats] = useState<FinalStats | null>(null);
   const [statsAll, setStatsAll] = useState<AllStats>(EMPTY_STATS);
+  const statsAllRef = useRef<AllStats>(EMPTY_STATS);
+  statsAllRef.current = statsAll;
   const [latencyOffset, setLatencyOffset] = useState<number>(0);
-  const [shareUrl, setShareUrl] = useState<string>("");
+  const [ytLanguage, setYtLanguage] = useState<string>("en-US");
   const [challenge, setChallenge] = useState<
     | null
     | { score: number; combo: number; acc: number; diff: Difficulty }
@@ -674,12 +681,13 @@ export default function PixelPulseRush() {
   }, []);
 
   const playUiSfx = useCallback((type: "click" | "start" | "diff" | "pause") => {
-    if (soundMuted) return;
+    if (mutedRef.current || ytPausedRef.current) return;
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
-      const ctx = (window as any)._uiAudioCtx || new AudioCtx();
-      (window as any)._uiAudioCtx = ctx;
+      const win = window as unknown as { _uiAudioCtx?: AudioContext };
+      const ctx = win._uiAudioCtx || new AudioCtx();
+      win._uiAudioCtx = ctx;
       if (ctx.state === "suspended") void ctx.resume();
       const now = ctx.currentTime;
       const osc = ctx.createOscillator();
@@ -724,12 +732,25 @@ export default function PixelPulseRush() {
     } catch {
       /* ignore audio context restrictions before user gesture */
     }
-  }, [soundMuted]);
+  }, []);
+
+  const syncUiAudioContext = useCallback((muted: boolean) => {
+    try {
+      const win = window as unknown as { _uiAudioCtx?: AudioContext };
+      const uiCtx = win._uiAudioCtx;
+      if (!uiCtx) return;
+      if (muted && uiCtx.state === "running") void uiCtx.suspend();
+      else if (!muted && !ytPausedRef.current && uiCtx.state === "suspended") void uiCtx.resume();
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   const toggleMute = useCallback(() => {
     const next = !mutedRef.current;
     mutedRef.current = next;
     setSoundMuted(next);
+    syncUiAudioContext(next);
     const eng = engineRef.current;
     if (eng) {
       try {
@@ -738,7 +759,7 @@ export default function PixelPulseRush() {
         /* ignore */
       }
     }
-  }, []);
+  }, [syncUiAudioContext]);
 
   const hitsRef = useRef(0);
   const totalRef = useRef(0);
@@ -753,6 +774,7 @@ export default function PixelPulseRush() {
   const INTERSTITIAL_MIN_INTERVAL_MS = 90_000;
   const [rewardGranted, setRewardGranted] = useState(false);
   const [rewardPending, setRewardPending] = useState(false);
+  const [rewardHint, setRewardHint] = useState<string | null>(null);
 
   // Interstitial availability hint for the current pause/game-over screen.
   //  - "cooldown"   : rate-limited by our INTERSTITIAL_MIN_INTERVAL_MS
@@ -766,11 +788,16 @@ export default function PixelPulseRush() {
   const ytPausedRef = useRef(false);
   const ytAutoPausedRef = useRef(false);
   const visibilityAutoPausedRef = useRef(false);
+  const resumeGameRef = useRef<() => Promise<void>>(async () => {});
 
   // ---------- Hidden debug overlay ----------
   // Toggle with backtick (`) or by appending ?debug=1 to the URL.
   const [debugOpen, setDebugOpen] = useState(false);
   const [debug, setDebug] = useState<DebugInfo>(() => ({
+    sdkVersion: "local",
+    ytLanguage: "en-US",
+    firstFrameReadyAt: null,
+    gameReadyAt: null,
     cloudSchemaVersion: CLOUD_SAVE_VERSION,
     cloudSourceVersion: null,
     cloudMigrationStatus: "pending",
@@ -968,7 +995,10 @@ export default function PixelPulseRush() {
         cloudAnalytics: getCloudSaveAnalyticsSummary(),
       });
       publishRetryState(bumped);
-      if (!res.noop) ytg.logError();
+      if (!res.noop) {
+        if (abandoned) ytg.logError();
+        else ytg.logWarning();
+      }
     },
     [patchDebug, publishRetryState],
   );
@@ -1066,9 +1096,26 @@ export default function PixelPulseRush() {
   useEffect(() => {
     let cancelled = false;
 
-    // Initial audio state from YT settings.
-    mutedRef.current = !ytg.isAudioEnabled();
-    patchDebug({ inPlayables: ytg.inPlayablesEnv() });
+    const refreshLanguage = async () => {
+      const lang = await ytg.getLanguage();
+      if (cancelled) return;
+      setYtLanguage(lang);
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = lang;
+      }
+      patchDebug({ ytLanguage: lang });
+    };
+
+    // Initial audio state from YT settings (sync both ref and visible UI state).
+    const initialAudio = ytg.isAudioEnabled();
+    mutedRef.current = !initialAudio;
+    setSoundMuted(!initialAudio);
+    syncUiAudioContext(!initialAudio);
+    patchDebug({
+      inPlayables: ytg.inPlayablesEnv(),
+      sdkVersion: ytg.getSdkVersion(),
+    });
+    void refreshLanguage();
 
     // Merge any cloud save into local stats (cloud wins on higher values).
     // Payload is versioned (see migrateCloudPayload) so older saves are
@@ -1107,17 +1154,23 @@ export default function PixelPulseRush() {
       cloudReadyRef.current = true;
     })();
 
-
-    // Signal SDK milestones. firstFrameReady after paint, gameReady when interactable.
-    const raf = requestAnimationFrame(() => {
+    // Signal SDK milestones in strict order: firstFrameReady on first paint,
+    // followed by gameReady once the interactive start surface is painted.
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
       ytg.firstFrameReady();
-      // The idle menu is interactable immediately.
-      ytg.gameReady();
+      patchDebug({ firstFrameReadyAt: Date.now() });
+      raf2 = requestAnimationFrame(() => {
+        ytg.gameReady();
+        patchDebug({ gameReadyAt: Date.now() });
+      });
     });
 
     // React to YouTube-driven audio, pause and resume.
     const offAudio = ytg.onAudioEnabledChange((enabled) => {
       mutedRef.current = !enabled;
+      setSoundMuted(!enabled);
+      syncUiAudioContext(!enabled);
       const eng = engineRef.current;
       if (eng) {
         try {
@@ -1132,7 +1185,7 @@ export default function PixelPulseRush() {
     // a user-initiated pause must stay paused when the tab comes back.
     const offPause = ytg.onPause(() => {
       ytPausedRef.current = true;
-      // Always silence audio, whatever screen we're on.
+      syncUiAudioContext(true);
       const eng = engineRef.current;
       if (eng) {
         try {
@@ -1146,12 +1199,46 @@ export default function PixelPulseRush() {
         stateRef.current = "paused";
         setState("paused");
         eng?.pause();
+      } else if (stateRef.current === "calibrating") {
+        try {
+          void calibRef.current?.ctx.suspend();
+        } catch {
+          /* ignore */
+        }
       } else {
         eng?.pause();
+      }
+
+      // onPause may precede eviction — persist any in-progress high score & flush queue.
+      const diff = difficultyRef.current;
+      const curStats = statsAllRef.current;
+      const prevBest = curStats[diff].bestScore;
+      if (scoreRef.current > prevBest) {
+        const next: AllStats = {
+          ...curStats,
+          [diff]: {
+            ...curStats[diff],
+            bestScore: scoreRef.current,
+            bestCombo: Math.max(curStats[diff].bestCombo, bestComboRef.current),
+          },
+        };
+        setStatsAll(next);
+        saveStats(next);
+        const overallBest = Math.max(
+          next.easy.bestScore,
+          next.normal.bestScore,
+          next.hard.bestScore,
+        );
+        void ytg.sendScore(overallBest);
+        void queueCloudSave(encodeCloudPayload(next));
+      } else {
+        void flushCloudQueue({ force: true });
       }
     });
     const offResume = ytg.onResume(() => {
       ytPausedRef.current = false;
+      void refreshLanguage();
+      syncUiAudioContext(mutedRef.current);
       const eng = engineRef.current;
       const restoreGain = () => {
         if (!eng) return;
@@ -1161,6 +1248,13 @@ export default function PixelPulseRush() {
           /* ignore */
         }
       };
+      if (stateRef.current === "calibrating") {
+        try {
+          void calibRef.current?.ctx.resume();
+        } catch {
+          /* ignore */
+        }
+      }
       // Auto-resume gameplay if YouTube triggered pause AND document is visible
       if (
         (ytAutoPausedRef.current || visibilityAutoPausedRef.current) &&
@@ -1169,7 +1263,7 @@ export default function PixelPulseRush() {
       ) {
         ytAutoPausedRef.current = false;
         visibilityAutoPausedRef.current = false;
-        void resumeGame().then(() => {
+        void resumeGameRef.current().then(() => {
           restoreGain();
         });
         return;
@@ -1184,13 +1278,13 @@ export default function PixelPulseRush() {
 
     return () => {
       cancelled = true;
-      cancelAnimationFrame(raf);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
       offAudio();
       offPause();
       offResume();
     };
-  }, []);
-
+  }, [flushCloudQueue, patchDebug, queueCloudSave, syncUiAudioContext]);
 
   // Try to surface an interstitial at a natural break. Sets a UI hint so the
   // player knows whether an ad was actually requested, deferred by cooldown,
@@ -1212,7 +1306,10 @@ export default function PixelPulseRush() {
       return;
     }
     lastInterstitialAtRef.current = now;
+    syncUiAudioContext(true);
     const ok = await ytg.requestInterstitialAd();
+    const allowAudio = !mutedRef.current && ytg.isAudioEnabled();
+    syncUiAudioContext(!allowAudio);
     setInterstitialHint(ok ? "shown" : "unavailable");
     patchDebug({
       lastAd: {
@@ -1222,7 +1319,7 @@ export default function PixelPulseRush() {
       },
       ...(ok ? {} : { lastError: "interstitial request failed" }),
     });
-  }, [patchDebug]);
+  }, [patchDebug, syncUiAudioContext]);
 
 
   const endGame = useCallback(() => {
@@ -1252,6 +1349,7 @@ export default function PixelPulseRush() {
     setFinalStats(stats);
     setRewardGranted(false);
     setRewardPending(false);
+    setRewardHint(null);
 
     // Compute final TypeSafe System One Evaluation Report
     const recent = hitDeltasRef.current.slice(-30);
@@ -1286,23 +1384,15 @@ export default function PixelPulseRush() {
     };
     setStatsAll(next);
     saveStats(next);
-    // Push best-score to YouTube leaderboards and mirror stats to cloud save
+    // Push overall best score to YouTube Playables and mirror stats to cloud save
     // (queued + retried on transient failure) using the current envelope.
-    void ytg.sendScore(next[difficulty].bestScore);
+    const overallBest = Math.max(
+      next.easy.bestScore,
+      next.normal.bestScore,
+      next.hard.bestScore,
+    );
+    void ytg.sendScore(overallBest);
     void queueCloudSave(encodeCloudPayload(next));
-
-
-    try {
-      const u = new URL(window.location.href);
-      u.search = "";
-      u.searchParams.set("s", String(stats.score));
-      u.searchParams.set("c", String(stats.bestCombo));
-      u.searchParams.set("a", String(accuracy));
-      u.searchParams.set("d", stats.difficulty);
-      setShareUrl(u.toString());
-    } catch {
-      setShareUrl("");
-    }
 
     // Natural break: game over. Only if we didn't already show one this run.
     if (!shownInterstitialThisRunRef.current) {
@@ -1339,6 +1429,7 @@ export default function PixelPulseRush() {
     setFinalStats(null);
     setRewardGranted(false);
     setRewardPending(false);
+    setRewardHint(null);
     shownInterstitialThisRunRef.current = false;
     setInterstitialHint(null);
 
@@ -1401,6 +1492,7 @@ export default function PixelPulseRush() {
     stateRef.current = "playing";
     setState("playing");
   }, []);
+  resumeGameRef.current = resumeGame;
 
   const quitToMenu = useCallback(() => {
     engineRef.current?.stop();
@@ -1608,7 +1700,7 @@ export default function PixelPulseRush() {
         bestCombo: bestComboRef.current,
         recentConsecutiveMisses: consecutiveMissesRef.current,
         bpm: engine.bpm,
-        difficulty,
+        difficulty: difficultyRef.current,
         laneDistribution: [...laneDistributionRef.current],
         elapsedSeconds: Math.max(1, Math.floor((performance.now() - gameStartTimeRef.current) / 1000)),
       });
@@ -2165,9 +2257,20 @@ export default function PixelPulseRush() {
 
   const claimRewardedBonus = useCallback(async () => {
     if (!finalStats || rewardGranted || rewardPending) return;
+    if (!ytg.inPlayablesEnv()) {
+      setRewardHint("Rewarded ads are available inside YouTube Playables.");
+      patchDebug({
+        lastAd: { kind: "rewarded", result: "skipped: not in Playables", at: Date.now() },
+      });
+      return;
+    }
     setRewardPending(true);
+    setRewardHint(null);
+    syncUiAudioContext(true);
     const startedAt = Date.now();
     const earned = await ytg.requestRewardedAd(REWARD_ID);
+    const allowAudio = !mutedRef.current && ytg.isAudioEnabled();
+    syncUiAudioContext(!allowAudio);
     setRewardPending(false);
     patchDebug({
       lastAd: {
@@ -2178,8 +2281,7 @@ export default function PixelPulseRush() {
       ...(earned ? {} : { lastError: "rewarded ad not earned" }),
     });
     if (!earned) {
-      // Graceful fallback: ad failed, wasn't watched to completion, or
-      // Playables env is unavailable. Leave the button available for retry.
+      setRewardHint("Ad not completed or unavailable right now.");
       return;
     }
     // Apply the bonus to the final-stats card and persist a new best if beaten.
@@ -2192,6 +2294,7 @@ export default function PixelPulseRush() {
     };
     setFinalStats(updated);
     setRewardGranted(true);
+    setRewardHint(null);
 
     const prev = statsAll[updated.difficulty];
     if (bonusScore > prev.bestScore) {
@@ -2201,190 +2304,15 @@ export default function PixelPulseRush() {
       };
       setStatsAll(next);
       saveStats(next);
-      void ytg.sendScore(bonusScore);
+      const overallBest = Math.max(
+        next.easy.bestScore,
+        next.normal.bestScore,
+        next.hard.bestScore,
+      );
+      void ytg.sendScore(overallBest);
       void queueCloudSave(encodeCloudPayload(next));
     }
-
-
-    // Refresh the share URL to reflect the bonused score.
-    try {
-      const u = new URL(window.location.href);
-      u.search = "";
-      u.searchParams.set("s", String(bonusScore));
-      u.searchParams.set("c", String(updated.bestCombo));
-      u.searchParams.set("a", String(updated.accuracy));
-      u.searchParams.set("d", updated.difficulty);
-      setShareUrl(u.toString());
-    } catch {
-      /* ignore */
-    }
-  }, [finalStats, rewardGranted, rewardPending, statsAll, queueCloudSave, patchDebug]);
-
-  // ---------- Share ----------
-  const buildShareText = (fs: FinalStats) =>
-    `🕹️ Pixel Pulse Rush [${DIFFICULTIES[fs.difficulty].label}]\nScore ${fs.score} · Combo ${fs.bestCombo}x · ${fs.accuracy}% acc — beat my run:`;
-
-  const shareScore = async () => {
-    if (!finalStats) return;
-    const text = buildShareText(finalStats);
-    const url = shareUrl || window.location.href;
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: "Pixel Pulse Rush", text, url });
-        return;
-      }
-    } catch {
-      /* ignore */
-    }
-    try {
-      await navigator.clipboard.writeText(`${text}\n${url}`);
-      alert("Score link copied to clipboard!");
-    } catch {
-      alert(`${text}\n${url}`);
-    }
-  };
-
-  const copyShareLink = async () => {
-    const url = shareUrl || window.location.href;
-    try {
-      await navigator.clipboard.writeText(url);
-      alert("Link copied!");
-    } catch {
-      prompt("Copy this link:", url);
-    }
-  };
-
-  const socialLinks = useMemo(() => {
-    if (!finalStats) return null;
-    const text = buildShareText(finalStats);
-    const url = shareUrl || (typeof window !== "undefined" ? window.location.href : "");
-    const enc = encodeURIComponent;
-    return {
-      twitter: `https://twitter.com/intent/tweet?text=${enc(text)}&url=${enc(url)}`,
-      facebook: `https://www.facebook.com/sharer/sharer.php?u=${enc(url)}&quote=${enc(text)}`,
-      reddit: `https://www.reddit.com/submit?url=${enc(url)}&title=${enc(`Pixel Pulse Rush — ${finalStats.score}`)}`,
-      whatsapp: `https://api.whatsapp.com/send?text=${enc(`${text} ${url}`)}`,
-    };
-  }, [finalStats, shareUrl]);
-
-  const buildCardCanvas = () => {
-    if (!finalStats) return null;
-    const c = document.createElement("canvas");
-    c.width = 1200;
-    c.height = 630;
-    const g = c.getContext("2d")!;
-    const grad = g.createLinearGradient(0, 0, 1200, 630);
-    grad.addColorStop(0, "#1a0836");
-    grad.addColorStop(1, "#06222f");
-    g.fillStyle = grad;
-    g.fillRect(0, 0, 1200, 630);
-    g.strokeStyle = "rgba(180,100,255,0.2)";
-    for (let y = 0; y < 630; y += 32) {
-      g.beginPath();
-      g.moveTo(0, y);
-      g.lineTo(1200, y);
-      g.stroke();
-    }
-    const colors = ["#ff3ea5", "#22e2ff", "#ffe94a", "#5cff8a"];
-    for (let i = 0; i < 40; i++) {
-      g.fillStyle = colors[i % 4];
-      g.globalAlpha = 0.3 + (i % 5) * 0.1;
-      const bx = (i * 137) % 1200;
-      const by = (i * 211) % 630;
-      g.fillRect(bx, by, 20, 20);
-    }
-    g.globalAlpha = 1;
-    g.fillStyle = "#ffe94a";
-    g.font = "bold 64px monospace";
-    g.fillText("PIXEL PULSE RUSH", 60, 110);
-    g.fillStyle = "rgba(255,255,255,0.7)";
-    g.font = "28px monospace";
-    g.fillText(
-      `${DIFFICULTIES[finalStats.difficulty].label} · ${Math.round(finalStats.bpm)} BPM`,
-      60,
-      155,
-    );
-    g.fillStyle = "#ff3ea5";
-    g.font = "bold 180px monospace";
-    g.fillText(String(finalStats.score), 60, 340);
-    g.fillStyle = "#22e2ff";
-    g.font = "36px monospace";
-    g.fillText(`COMBO  ${finalStats.bestCombo}x`, 60, 430);
-    g.fillText(`ACC    ${finalStats.accuracy}%`, 60, 480);
-    g.fillText(`HITS   ${finalStats.hits}/${finalStats.total}`, 60, 530);
-    g.fillStyle = "rgba(255,255,255,0.6)";
-    g.font = "24px monospace";
-    g.fillText("tap the beat · chase the combo", 60, 590);
-    return c;
-  };
-
-  const downloadCard = () => {
-    const c = buildCardCanvas();
-    if (!c || !finalStats) return;
-    const url = c.toDataURL("image/png");
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `pixel-pulse-rush-${finalStats.score}.png`;
-    a.click();
-  };
-
-  const downloadCardPdf = () => {
-    const c = buildCardCanvas();
-    if (!c || !finalStats) return;
-    const imgData = c.toDataURL("image/jpeg", 0.92);
-    const jpegBinary = atob(imgData.split(",")[1]);
-    const jpegBytes = new Uint8Array(jpegBinary.length);
-    for (let i = 0; i < jpegBinary.length; i++) jpegBytes[i] = jpegBinary.charCodeAt(i);
-
-    const W = 1200;
-    const H = 630;
-    const parts: (string | Uint8Array)[] = [];
-    const offsets: number[] = [];
-    let pos = 0;
-    const push = (s: string | Uint8Array) => {
-      parts.push(s);
-      pos += typeof s === "string" ? s.length : s.length;
-    };
-    const startObj = (n: number) => {
-      offsets[n] = pos;
-      push(`${n} 0 obj\n`);
-    };
-    push("%PDF-1.4\n%\xff\xff\xff\xff\n");
-    startObj(1);
-    push("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    startObj(2);
-    push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-    startObj(3);
-    push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`,
-    );
-    startObj(4);
-    push(
-      `<< /Type /XObject /Subtype /Image /Width ${W} /Height ${H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`,
-    );
-    push(jpegBytes);
-    push("\nendstream\nendobj\n");
-    const contentStream = `q\n${W} 0 0 ${H} 0 0 cm\n/Im0 Do\nQ\n`;
-    startObj(5);
-    push(`<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`);
-    const xrefStart = pos;
-    push(`xref\n0 6\n0000000000 65535 f \n`);
-    for (let i = 1; i <= 5; i++) {
-      push(String(offsets[i]).padStart(10, "0") + " 00000 n \n");
-    }
-    push(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
-
-    const blobParts: BlobPart[] = parts.map((p) =>
-      typeof p === "string" ? p : new Uint8Array(p),
-    );
-    const blob = new Blob(blobParts, { type: "application/pdf" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `pixel-pulse-rush-${finalStats.score}.pdf`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
+  }, [finalStats, rewardGranted, rewardPending, statsAll, queueCloudSave, patchDebug, syncUiAudioContext]);
 
   // ---------- Calibration ----------
   const calibRef = useRef<{
@@ -2452,7 +2380,7 @@ export default function PixelPulseRush() {
     const c = calibRef.current;
     if (c) {
       try {
-        c.ctx.close();
+        if (c.ctx.state !== "closed") void c.ctx.close().catch(() => {});
       } catch {
         /* ignore */
       }
@@ -2467,7 +2395,7 @@ export default function PixelPulseRush() {
     const c = calibRef.current;
     if (c) {
       try {
-        c.ctx.close();
+        if (c.ctx.state !== "closed") void c.ctx.close().catch(() => {});
       } catch {
         /* ignore */
       }
@@ -2485,6 +2413,16 @@ export default function PixelPulseRush() {
   };
 
   const diffKeys = useMemo(() => Object.keys(DIFFICULTIES) as Difficulty[], []);
+  const fmtNum = useCallback(
+    (n: number) => {
+      try {
+        return new Intl.NumberFormat(ytLanguage).format(n);
+      } catch {
+        return String(n);
+      }
+    },
+    [ytLanguage],
+  );
 
   return (
     <div className="h-screen w-screen max-h-screen overflow-hidden flex flex-col items-center justify-between p-2 sm:p-3 relative font-apple select-none touch-none bg-[#06040d]">
@@ -2517,7 +2455,7 @@ export default function PixelPulseRush() {
             <div className="text-[9px] text-white/50 font-apple flex items-center gap-2 mt-0.5">
               <span>{engineRef.current ? Math.round(engineRef.current.bpm) : DIFFICULTIES[difficulty].bpm} BPM</span>
               <span>·</span>
-              <span>HI-SCORE {statsAll[difficulty].bestScore}</span>
+              <span>HI-SCORE {fmtNum(statsAll[difficulty].bestScore)}</span>
             </div>
           </div>
         </div>
@@ -2526,7 +2464,7 @@ export default function PixelPulseRush() {
           {/* Live Score & Combo during gameplay */}
           {state === "playing" && (
             <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 border border-white/12 font-mono text-xs shadow-sm">
-              <span className="text-glow-yellow font-bold">SCORE {hud.score}</span>
+              <span className="text-glow-yellow font-bold">SCORE {fmtNum(hud.score)}</span>
               {hud.combo > 1 && (
                 <span className="text-glow-pink font-bold">{hud.combo}x</span>
               )}
@@ -2725,7 +2663,7 @@ export default function PixelPulseRush() {
                     <div>
                       <div className="text-[8px] text-white/50">SCORE</div>
                       <div className="text-glow-yellow text-xs font-bold">
-                        {statsAll[difficulty].bestScore}
+                        {fmtNum(statsAll[difficulty].bestScore)}
                       </div>
                     </div>
                     <div>
@@ -2889,7 +2827,7 @@ export default function PixelPulseRush() {
                   {DIFFICULTIES[finalStats.difficulty].label} · {Math.round(finalStats.bpm)} BPM
                 </div>
                 <div className="font-display text-glow-yellow text-4xl sm:text-5xl mb-2">
-                  {finalStats.score}
+                  {fmtNum(finalStats.score)}
                 </div>
 
                 {(finalStats.newBestScore || finalStats.newBestCombo) && (
@@ -2930,6 +2868,11 @@ export default function PixelPulseRush() {
                         ? "LOADING AD…"
                         : `🎁 WATCH AD · +${REWARD_BONUS_POINTS} PTS`}
                   </button>
+                  {rewardHint && (
+                    <div className="mt-1 text-[9px] font-mono text-white/55 text-center">
+                      {rewardHint}
+                    </div>
+                  )}
                 </div>
 
                 {/* Pure Arcade Game Over Actions */}
@@ -3131,6 +3074,10 @@ function DebugOverlay({
         },
         environment: {
           inPlayables: info.inPlayables,
+          sdkVersion: info.sdkVersion,
+          ytLanguage: info.ytLanguage,
+          firstFrameReadyAt: info.firstFrameReadyAt,
+          gameReadyAt: info.gameReadyAt,
           userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "unknown",
           url: typeof window !== "undefined" ? window.location.href : "",
           visibilityState: typeof document !== "undefined" ? document.visibilityState : "unknown",
@@ -3152,7 +3099,7 @@ function DebugOverlay({
   };
 
   return (
-    <div className="pointer-events-none absolute top-2 right-2 z-30 max-w-[280px] text-[10px] font-mono leading-tight">
+    <div className="pointer-events-none absolute top-12 right-2 z-30 max-w-[280px] text-[10px] font-mono leading-tight">
       <div className="pointer-events-auto rounded border border-[var(--neon-cyan)]/60 bg-black/85 p-2 text-white/85 shadow-[0_0_18px_-4px_var(--neon-cyan)]">
         <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-white/10">
           <span className="text-glow-cyan font-display text-[9px]">DEBUG</span>
@@ -3185,6 +3132,15 @@ function DebugOverlay({
           playables env:{" "}
           <span className={info.inPlayables ? "text-glow-cyan" : "text-white/50"}>
             {info.inPlayables ? "yes" : "no"}
+          </span>
+          {" · sdk: "}
+          <span className="text-glow-yellow">{info.sdkVersion}</span>
+        </div>
+        <div>
+          lang: <span className="text-glow-cyan">{info.ytLanguage}</span>
+          {" · ready: "}
+          <span className="text-glow-green">
+            {info.firstFrameReadyAt && info.gameReadyAt ? "1st+game" : "pending"}
           </span>
         </div>
         <div className="mt-1 border-t border-white/10 pt-1">
