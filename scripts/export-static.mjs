@@ -36,9 +36,10 @@ async function exportStatic() {
   }
 
   const distDir = path.resolve("dist");
-  if (!fs.existsSync(distDir)) {
-    fs.mkdirSync(distDir, { recursive: true });
+  if (fs.existsSync(distDir)) {
+    fs.rmSync(distDir, { recursive: true, force: true });
   }
+  fs.mkdirSync(distDir, { recursive: true });
 
   // Copy assets folder from .output/public/assets to dist/assets
   const srcAssetsDir = path.resolve(".output/public/assets");
@@ -53,17 +54,28 @@ async function exportStatic() {
   }
 
   // Patch client JS bundles so TanStack Router dynamically resolves basepath on GitHub Pages subpaths
+  // and asset URLs (e.g. CSS preloads in route manifests) use relative ./assets/ paths
   const jsFiles = fs.readdirSync(destAssetsDir).filter((f) => f.endsWith(".js"));
   for (const jsFile of jsFiles) {
     const fullPath = path.resolve(destAssetsDir, jsFile);
     let code = fs.readFileSync(fullPath, "utf-8");
+    let changed = false;
     if (code.includes("basepath:``")) {
       code = code.replace(
         /basepath:``/g,
         'basepath:(typeof window<"u"&&/pixel-pulse-rush/i.test(window.location.pathname)?window.location.pathname.match(/^\\/[^/]+/)[0]:"")'
       );
-      fs.writeFileSync(fullPath, code, "utf-8");
+      changed = true;
       console.log(`Patched dynamic basepath in ${jsFile}`);
+    }
+    const relPatched = code.replace(/(["'`])\/assets\//g, "$1./assets/");
+    if (relPatched !== code) {
+      code = relPatched;
+      changed = true;
+      console.log(`Patched relative ./assets/ paths in ${jsFile}`);
+    }
+    if (changed) {
+      fs.writeFileSync(fullPath, code, "utf-8");
     }
   }
 
